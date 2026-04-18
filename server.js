@@ -185,6 +185,163 @@ async function fetchNewEmails() {
   return newEmails;
 }
 
+// --- Microsoft Graph (Outlook) Integration ---
+// Requires Node 18+ for native fetch. No extra npm packages needed.
+// Azure AD app registration → Scopes: Mail.Read offline_access
+// Set MS_CLIENT_ID, MS_CLIENT_SECRET, MS_TENANT_ID, MS_REFRESH_TOKEN, WATCHED_FOLDERS in .env
+
+let msTokenCache = { token: null, expiresAt: 0 };
+
+async function getMSAccessToken() {
+  if (msTokenCache.token && Date.now() < msTokenCache.expiresAt - 60000) {
+    return msTokenCache.token;
+  }
+  const res = await fetch(
+    `https://login.microsoftonline.com/${process.env.MS_TENANT_ID || 'common'}/oauth2/v2.0/token`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        client_id: process.env.MS_CLIENT_ID,
+        client_secret: process.env.MS_CLIENT_SECRET,
+        refresh_token: process.env.MS_REFRESH_TOKEN,
+        scope: 'https://graph.microsoft.com/Mail.Read offline_access'
+      })
+    }
+  );
+  const data = await res.json();
+  if (!data.access_token) throw new Error(`MS token error: ${data.error_description || data.error}`);
+  // Rotate refresh token if Graph returns a new one
+  if (data.refresh_token) process.env.MS_REFRESH_TOKEN = data.refresh_token;
+  msTokenCache = { token: data.access_token, expiresAt: Date.now() + data.expires_in * 1000 };
+  return data.access_token;
+}
+
+async function graphGet(path, token) {
+  const res = await fetch(`https://graph.microsoft.com/v1.0${path}`, {
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+  });
+  if (!res.ok) throw new Error(`Graph ${path} → HTTP ${res.status}`);
+  return res.json();
+}
+
+// Resolve display names like "Inbox", "Sales Leads", "VIP" → Graph folder IDs.
+// Checks well-known names first (fast), then lists all mail folders, then checks
+// Inbox children (catches sub-folders like "Inbox/VIP").
+async function getWatchedFolderIds(names, token) {
+  const WELL_KNOWN = { inbox: 'inbox', drafts: 'drafts', sentitems: 'sentitems', deleteditems: 'deleteditems' };
+  const ids = [];
+
+  // Build a flat map of all top-level folder names → IDs
+  const topData = await graphGet('/me/mailFolders?$top=100&$select=id,displayName', token);
+  const topMap = {};
+  for (const f of topData.value || []) topMap[f.displayName.toLowerCase()] = f.id;
+
+  // Also fetch Inbox children (one level deep)
+  let inboxChildMap = {};
+  try {
+    const inboxChildData = await graphGet('/me/mailFolders/inbox/childFolders?$top=100&$select=id,displayName', token);
+    for (const f of inboxChildData.value || []) inboxChildMap[f.displayName.toLowerCase()] = f.id;
+  } catch { /* non-fatal */ }
+
+  for (const name of names) {
+    const lower = name.trim().toLowerCase();
+    if (WELL_KNOWN[lower]) {
+      ids.push(WELL_KNOWN[lower]); // use Graph well-known name
+    } else if (topMap[lower]) {
+      ids.push(topMap[lower]);
+    } else if (inboxChildMap[lower]) {
+      ids.push(inboxChildMap[lower]);
+    } else {
+      console.warn(`Outlook: folder "${name}" not found — skipping`);
+    }
+  }
+  return ids;
+}
+
+function stripHtml(html) {
+  return html.replace(/<style[\s\S]*?<\/style>/gi, '')
+             .replace(/<[^>]+>/g, ' ')
+             .replace(/\s{2,}/g, ' ')
+             .trim();
+}
+
+async function fetchOutlookEmails() {
+  const token = await getMSAccessToken();
+
+  const folderNames = (process.env.WATCHED_FOLDERS || 'Inbox')
+    .split(',').map(s => s.trim()).filter(Boolean);
+  const folderIds = await getWatchedFolderIds(folderNames, token);
+
+  if (!folderIds.length) throw new Error('No valid Outlook folders resolved from WATCHED_FOLDERS');
+
+  const existing = readEmails();
+  const seenIds = new Set(existing.map(e => e.messageId).filter(Boolean));
+  const newEmails = [];
+
+  const since = new Date();
+  since.setDate(since.getDate() - 1);
+  const sinceIso = since.toISOString();
+
+  for (const folderId of folderIds) {
+    const path = `/me/mailFolders/${folderId}/messages` +
+      `?$filter=receivedDateTime ge ${sinceIso}` +
+      `&$select=id,internetMessageId,from,subject,receivedDateTime,body` +
+      `&$top=50&$orderby=receivedDateTime desc`;
+
+    const data = await graphGet(path, token);
+    for (const msg of data.value || []) {
+      const msgId = msg.internetMessageId || msg.id;
+      if (seenIds.has(msgId)) continue;
+
+      const bodyContent = msg.body?.contentType === 'html'
+        ? stripHtml(msg.body.content)
+        : (msg.body?.content || '');
+
+      const emailData = {
+        id: uuidv4(),
+        messageId: msgId,
+        from: msg.from?.emailAddress
+          ? `${msg.from.emailAddress.name || ''} <${msg.from.emailAddress.address}>`.trim()
+          : 'Unknown',
+        subject: msg.subject || '(no subject)',
+        date: msg.receivedDateTime || new Date().toISOString(),
+        body: bodyContent,
+        fetchedAt: new Date().toISOString(),
+        analysis: null,
+        analysisError: null,
+        pushed: { contact: false, account: false, deal: false }
+      };
+
+      try {
+        emailData.analysis = await analyzeEmail(emailData);
+        console.log(`Analyzed (Outlook): "${emailData.subject}" → ${emailData.analysis.priority}`);
+      } catch (err) {
+        emailData.analysisError = err.message;
+        console.error(`Analysis failed (Outlook) for "${emailData.subject}":`, err.message);
+      }
+
+      newEmails.push(emailData);
+      seenIds.add(msgId);
+    }
+  }
+
+  if (newEmails.length > 0) writeEmails([...newEmails, ...existing]);
+  console.log(`Outlook fetch complete: ${newEmails.length} new emails from ${folderIds.length} folder(s)`);
+  return newEmails;
+}
+
+function isOutlookConfigured() {
+  return !!(process.env.MS_CLIENT_ID && process.env.MS_CLIENT_SECRET && process.env.MS_REFRESH_TOKEN);
+}
+
+// Unified fetch dispatcher — Graph when Outlook is configured, IMAP otherwise.
+async function fetchEmailsUnified() {
+  if (isOutlookConfigured()) return fetchOutlookEmails();
+  return fetchNewEmails();
+}
+
 // --- Daily Summary Email ---
 function buildSummaryHtml(emails) {
   const high = emails.filter(e => e.analysis?.priority === 'HIGH');
@@ -286,8 +443,8 @@ cron.schedule('0 8 * * *', async () => {
 });
 
 cron.schedule('0 * * * *', async () => {
-  if (!process.env.IMAP_USER) return;
-  try { await fetchNewEmails(); }
+  if (!process.env.IMAP_USER && !isOutlookConfigured()) return;
+  try { await fetchEmailsUnified(); }
   catch (e) { console.error('Fetch error:', e.message); }
 });
 
@@ -304,12 +461,12 @@ app.get('/api/emails', requireApiKey, (req, res) => {
 
 // Must be defined before /:id to avoid 'fetch' matching as an id
 app.post('/api/emails/fetch', requireApiKey, async (req, res) => {
-  if (!process.env.IMAP_USER) {
-    return res.status(400).json({ error: 'IMAP not configured — set IMAP_USER and IMAP_PASS in .env' });
+  if (!process.env.IMAP_USER && !isOutlookConfigured()) {
+    return res.status(400).json({ error: 'No email source configured — set IMAP_USER/IMAP_PASS or MS_CLIENT_ID/MS_CLIENT_SECRET/MS_REFRESH_TOKEN in .env' });
   }
   try {
-    const newEmails = await fetchNewEmails();
-    res.json({ fetched: newEmails.length });
+    const newEmails = await fetchEmailsUnified();
+    res.json({ fetched: newEmails.length, source: isOutlookConfigured() ? 'outlook' : 'imap' });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
