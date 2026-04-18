@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>Email Triage Agent</title>
+
+    <script src="https://live.zwidgets.com/js-sdk/1.2/ZohoEmbededAppSDK.min.js"></script>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+
+    <style>
+        body { padding: 14px; background: #f8f9fa; font-size: 14px; }
+
+        .widget-card {
+            background: white;
+            padding: 14px 16px;
+            border-radius: 8px;
+            box-shadow: 0 2px 4px rgba(0,0,0,.08);
+            margin-bottom: 12px;
+        }
+
+        /* Priority left-border on each email card */
+        .p-HIGH   { border-left: 4px solid #dc3545; }
+        .p-MEDIUM { border-left: 4px solid #fd7e14; }
+        .p-LOW    { border-left: 4px solid #198754; }
+
+        /* Priority / sentiment badges */
+        .bg-HIGH   { background: #dc3545 !important; }
+        .bg-MEDIUM { background: #fd7e14 !important; }
+        .bg-LOW    { background: #198754 !important; }
+        .bg-URGENT   { background: #6f42c1 !important; }
+        .bg-POSITIVE { background: #198754 !important; }
+        .bg-NEUTRAL  { background: #6c757d !important; }
+        .bg-NEGATIVE { background: #dc3545 !important; }
+
+        /* Persona badges */
+        .bg-cs  { background: #0ea5e9 !important; }
+        .bg-csuccess { background: #10b981 !important; }
+        .bg-bd  { background: #8b5cf6 !important; }
+
+        .action-item {
+            background: #f8f9fa;
+            border-left: 3px solid #0d6efd;
+            padding: 5px 10px;
+            margin: 4px 0;
+            border-radius: 0 4px 4px 0;
+            font-size: 13px;
+        }
+
+        .crm-section {
+            background: #f0f4ff;
+            border-radius: 6px;
+            padding: 10px 12px;
+            margin-top: 10px;
+        }
+
+        .crm-record {
+            display: flex;
+            align-items: flex-start;
+            padding: 6px 0;
+            border-bottom: 1px solid #dee2e6;
+            gap: 8px;
+        }
+
+        .crm-record:last-child { border-bottom: none; }
+
+        .crm-record-info { flex: 1; font-size: 12px; color: #444; }
+
+        .pushed-tag {
+            display: inline-block;
+            background: #d1e7dd;
+            color: #0a3622;
+            font-size: 11px;
+            padding: 2px 7px;
+            border-radius: 10px;
+            white-space: nowrap;
+        }
+
+        .stat-number { font-size: 22px; font-weight: 700; }
+
+        .no-emails { text-align: center; padding: 40px 20px; color: #6c757d; }
+
+        .loading-overlay {
+            display: none;
+            position: fixed;
+            inset: 0;
+            background: rgba(255,255,255,.65);
+            z-index: 999;
+            align-items: center;
+            justify-content: center;
+        }
+        .loading-overlay.show { display: flex; }
+    </style>
+</head>
+<body>
+
+<div class="loading-overlay" id="loadingOverlay">
+    <div class="spinner-border text-primary"></div>
+</div>
+
+<div class="container-fluid px-0">
+
+    <!-- Header -->
+    <div class="widget-card">
+        <div class="d-flex justify-content-between align-items-start">
+            <div>
+                <h5 class="mb-0">Email Triage Agent</h5>
+                <small class="text-muted" id="lastFetched">Loading…</small>
+            </div>
+            <div class="d-flex gap-2">
+                <button onclick="fetchEmails()" class="btn btn-primary btn-sm" id="fetchBtn">Fetch Emails</button>
+                <button onclick="sendSummary()" class="btn btn-outline-secondary btn-sm">Send Summary</button>
+            </div>
+        </div>
+
+        <hr class="my-2">
+
+        <!-- Stats row -->
+        <div class="row text-center g-0">
+            <div class="col"><div class="stat-number" id="statTotal">—</div><div class="text-muted" style="font-size:11px">Total</div></div>
+            <div class="col"><div class="stat-number text-danger" id="statHigh">—</div><div class="text-muted" style="font-size:11px">High Priority</div></div>
+            <div class="col"><div class="stat-number text-primary" id="statActions">—</div><div class="text-muted" style="font-size:11px">Action Items</div></div>
+            <div class="col"><div class="stat-number text-warning" id="statPending">—</div><div class="text-muted" style="font-size:11px">Pending CRM</div></div>
+        </div>
+    </div>
+
+    <!-- Filters -->
+    <div class="widget-card py-2">
+        <div class="d-flex align-items-center flex-wrap gap-2">
+            <span class="text-muted" style="font-size:12px">Filter:</span>
+            <button onclick="setFilter('all')"     id="filter-all"     class="btn btn-sm btn-primary">All</button>
+            <button onclick="setFilter('HIGH')"    id="filter-HIGH"    class="btn btn-sm btn-outline-danger">High</button>
+            <button onclick="setFilter('MEDIUM')"  id="filter-MEDIUM"  class="btn btn-sm btn-outline-warning">Medium</button>
+            <button onclick="setFilter('LOW')"     id="filter-LOW"     class="btn btn-sm btn-outline-success">Low</button>
+            <button onclick="setFilter('pending')" id="filter-pending" class="btn btn-sm btn-outline-info">Pending CRM</button>
+            <span class="text-muted ms-2" style="font-size:12px">Persona:</span>
+            <button onclick="setPersona('all')"     id="persona-all"     class="btn btn-sm btn-secondary">All</button>
+            <button onclick="setPersona('cs')"      id="persona-cs"      class="btn btn-sm btn-outline-info">Customer Service</button>
+            <button onclick="setPersona('csuccess')"id="persona-csuccess"class="btn btn-sm btn-outline-success">Customer Success</button>
+            <button onclick="setPersona('bd')"      id="persona-bd"      class="btn btn-sm btn-outline-secondary" style="border-color:#8b5cf6;color:#8b5cf6">Biz Dev</button>
+        </div>
+    </div>
+
+    <!-- Status alert -->
+    <div id="statusMsg" class="alert d-none mb-2"></div>
+
+    <!-- Email Cards -->
+    <div id="emailList">
+        <div class="no-emails">
+            <div style="font-size:32px" class="mb-2">📭</div>
+            <div>No emails loaded. Click <strong>Fetch Emails</strong> to begin.</div>
+        </div>
+    </div>
+
+</div>
+
+<script src="./email-triage.js"></script>
+
+</body>
+</html>
